@@ -1,4 +1,4 @@
-#define VERSION "0.3.6"
+#define VERSION "0.3.7"
 #define CINTERFACE
 #define COBJMACROS
 #define DIRECTINPUT_VERSION 0x0800
@@ -2188,6 +2188,13 @@ static void FpuEnforce(const char *where, int frame) {
 typedef unsigned char (__attribute__((thiscall)) *PF_ReplayInputQuery)(void *self, int id,
                                                                        int delay);
 static int g_exSimulatingStageFrame = 0;
+
+/* The fast-forward replays up to ~19000 stage frames inside one real frame, so any
+   per-frame device I/O in the hook chain is multiplied by that frame count. */
+int SmdIsSimulatingStageFrame(void) {
+    return g_exSimulatingStageFrame;
+}
+
 static PF_ReplayInputQuery g_replayInputQueryOrig = NULL;
 static unsigned g_replayInputQueryLogRemaining = 0;
 
@@ -2670,6 +2677,7 @@ static int PatchPracticeFlagRead(DWORD addr) {
 
 typedef unsigned char (__cdecl *PF_FrameNoArg)(void);
 typedef struct { LONGLONG ticks, maxTicks; unsigned calls; } PerfStat;
+static int ExCountObjList(void);
 static PerfStat g_gamePerf[7];
 static const char *g_gamePerfName[7] = {
     "events", "object_update", "effects", "object_checks",
@@ -2700,6 +2708,7 @@ static void PerfFlush(int frame) {
         return;
     }
     if (frame < 0 || frame % 300 != 299) return;
+    Log("GamePerf: frames %d-%d objList=%d", frame - 299, frame, ExCountObjList());
     for (i = 0; i < 7; i++) {
         PerfStat *s = &g_gamePerf[i];
         if (s->calls) {
@@ -3295,6 +3304,13 @@ static int ExFindBgmTime(int bgmId) {
     return 0;
 }
 
+static int ExCountObjList(void) {
+    unsigned *n = *(unsigned**)(uintptr_t)0x4ea1ac;
+    int cnt = 0;
+    while (n && cnt < 65536) { n = (unsigned*)n[1]; cnt++; }
+    return cnt;
+}
+
 static int ExRunStageFrame(int frame) {
     typedef unsigned char (__cdecl *PF_Update)(void);
     unsigned char ok;
@@ -3307,8 +3323,9 @@ static int ExRunStageFrame(int frame) {
 }
 
 static void ExFastForward(int from, int target) {
-    int f;
+    int f, objBefore, objAfter;
 
+    objBefore = ExCountObjList();
     for (f = from; f < target; f++) {
         if (!ExRunStageFrame(f)) {
             Log("ExArea: normal frame update stopped at %d", f);
@@ -3316,7 +3333,9 @@ static void ExFastForward(int from, int target) {
         }
     }
     *(volatile int*)(uintptr_t)0x4dadf8 = target;
-    Log("ExArea: simulated frames %d..%d of events + object update", from, target - 1);
+    objAfter = ExCountObjList();
+    Log("ExArea: simulated frames %d..%d of events + object update (objList: %d -> %d)",
+        from, target - 1, objBefore, objAfter);
 }
 
 typedef struct { int type; unsigned w[6]; } ExBgEv;
@@ -3754,9 +3773,13 @@ static void ExSimulateSettled(int from, int target, int gt) {
     int captured = 0, f, extra, heldN = 0, layer;
 
     memset(tiles, 0, sizeof(tiles));
-    for (f = from; f < target; f++) ExStep(f, gt, &captured, tiles);
-    *(volatile int*)(uintptr_t)0x4dadf8 = target;
-    Log("ExArea: simulated frames %d..%d of events + object update", from, target - 1);
+    {
+        int objBefore = ExCountObjList();
+        for (f = from; f < target; f++) ExStep(f, gt, &captured, tiles);
+        *(volatile int*)(uintptr_t)0x4dadf8 = target;
+        Log("ExArea: simulated frames %d..%d of events + object update (objList: %d -> %d)",
+            from, target - 1, objBefore, ExCountObjList());
+    }
 
     if (captured && ExAllSettled(tiles)) {
         Log("ExArea: background of the area (group time %d) is already on screen at frame %d", gt, target);

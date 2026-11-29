@@ -1,4 +1,4 @@
-#define VERSION "0.3.6"
+#define VERSION "0.3.7"
 #include <windows.h>
 #include <d3d9.h>
 #include <mmsystem.h>
@@ -188,6 +188,31 @@ static volatile int g_SelectedLives = 2;
 static volatile int g_MefaCursor = 1;
 static volatile int g_CrStockCursor = 0;
 static volatile int g_CrGaugeCursor = 0;
+/* Fine CR gauge value in percent (0..100). Presets write it directly; the
+   slider row (UP/DOWN + LEFT/RIGHT +/-1%) edits it in 1% steps. */
+static volatile float g_CrGaugePct = 0.0f;
+/* Left/right stick state captured by the stage-menu input poll (0 = centered). */
+static int g_MenuJoyX = 0;
+/* Slider auto-repeat: holding LEFT/RIGHT keeps stepping the CR gauge in 1%
+   increments (300 ms initial delay, then 40 ms per step). dir: -1 left, +1
+   right, 0 released. Returns 1 when the value should step this frame. */
+static int CrGaugeSliderRepeat(int dir) {
+    static int prevDir = 0;
+    static DWORD pressT = 0, stepT = 0;
+    DWORD now;
+    if (dir == 0) { prevDir = 0; return 0; }
+    now = GetTickCount();
+    if (dir != prevDir) {
+        prevDir = dir;
+        pressT = stepT = now;
+        return 1;
+    }
+    if (now - pressT >= 300 && now - stepT >= 40) {
+        stepT = now;
+        return 1;
+    }
+    return 0;
+}
 static volatile DWORD g_SelectedMefaDword = 0x42c80000;
 static volatile DWORD g_SelectedCrDword = 0x00000000;
 static volatile int g_PendingStageInitStats = 0;
@@ -460,6 +485,10 @@ typedef struct {
 } CrGaugeItem;
 
 #define CR_GAUGE_ITEM_COUNT 5
+/* After the 5 preset rows the CR GAUGE column shows a seek-bar-like slider
+   row; LEFT/RIGHT move it in 1% steps. */
+#define CR_GAUGE_SLIDER_ROW CR_GAUGE_ITEM_COUNT
+#define CR_GAUGE_ROW_COUNT  (CR_GAUGE_ITEM_COUNT + 1)
 
 static const CrGaugeItem g_CrGaugeItems[CR_GAUGE_ITEM_COUNT] = {
     { 0.0f,   "0% (Default)" },
@@ -478,11 +507,20 @@ static void UpdateSelectedMefa(void) {
 }
 
 static void UpdateSelectedCr(void) {
-    float total = (float)g_CrStockItems[g_CrStockCursor].stock * 100.0f + g_CrGaugeItems[g_CrGaugeCursor].pct;
+    float total = (float)g_CrStockItems[g_CrStockCursor].stock * 100.0f + g_CrGaugePct;
     if (total > 300.0f) total = 300.0f;
     union { float f; DWORD dw; } u;
     u.f = total;
     g_SelectedCrDword = u.dw;
+}
+
+/* Set the fine gauge percent (rounded to whole percent, clamped 0..100). */
+static void CrGaugeSetPct(float pct) {
+    int v = (int)(pct + (pct >= 0.0f ? 0.5f : -0.5f));
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    g_CrGaugePct = (float)v;
+    UpdateSelectedCr();
 }
 
 static void PlaySoundDirect(DWORD pSoundObj) {
@@ -2030,22 +2068,49 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
     DrawSolidRect(pDevice, xCrGauge + 4.0f, paramBoxY + 4.0f, colW - 8.0f, headerH, headerBg4);
     DrawShadowText(g_pTitleFont, "CR GAUGE", (int)xCrGauge + (isHD ? 12 : 8), (int)paramBoxY + (isHD ? 8 : 5), titleCol4);
 
-    for (int i = 0; i < CR_GAUGE_ITEM_COUNT; i++) {
+    for (int i = 0; i < CR_GAUGE_ROW_COUNT; i++) {
         int itemY = paramStartY + (int)(i * paramLineSpacing);
         char buf[64];
-        if (i == g_CrGaugeCursor) {
-            if (g_ActiveColumn == 4) {
-                DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH, theme->hiOn);
-                snprintf(buf, sizeof(buf), ">> %s", g_CrGaugeItems[i].label);
-                DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, theme->hiTextOn);
+        if (i < CR_GAUGE_ITEM_COUNT) {
+            if (i == g_CrGaugeCursor) {
+                if (g_ActiveColumn == 4) {
+                    DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH, theme->hiOn);
+                    snprintf(buf, sizeof(buf), ">> %s", g_CrGaugeItems[i].label);
+                    DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, theme->hiTextOn);
+                } else {
+                    DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH, 0x22112233);
+                    snprintf(buf, sizeof(buf), ">  %s", g_CrGaugeItems[i].label);
+                    DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, 0xFF888888);
+                }
             } else {
-                DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH, 0x22112233);
-                snprintf(buf, sizeof(buf), ">  %s", g_CrGaugeItems[i].label);
-                DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, 0xFF888888);
+                snprintf(buf, sizeof(buf), "   %s", g_CrGaugeItems[i].label);
+                DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, (g_ActiveColumn == 4) ? theme->itemOn : theme->dimText);
             }
         } else {
-            snprintf(buf, sizeof(buf), "   %s", g_CrGaugeItems[i].label);
-            DrawShadowText(g_pFont, buf, (int)xCrGauge + 6, itemY, (g_ActiveColumn == 4) ? theme->itemOn : theme->dimText);
+            /* fine-adjust seek bar: shows the exact gauge percent, edited
+               with LEFT/RIGHT in 1% steps (hold to repeat). The percent label
+               is drawn on top of the bar so it never overlaps other rows. */
+            int on = (i == g_CrGaugeCursor);
+            float barX = xCrGauge + 8.0f;
+            float barW = colW - 16.0f;
+            float barH = isHD ? 14.0f : 10.0f;
+            float barY = (float)itemY + (paramHighlightH - barH) * 0.5f;
+            float fillW = barW * g_CrGaugePct / 100.0f;
+            if (on) {
+                DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH,
+                              (g_ActiveColumn == 4) ? theme->hiOn : theme->hiSel);
+            } else {
+                DrawSolidRect(pDevice, xCrGauge + 4.0f, (float)itemY - 1.0f, colW - 8.0f, paramHighlightH, 0x22112233);
+            }
+            DrawSolidRect(pDevice, barX, barY, barW, barH, 0x55112233);
+            if (fillW > 0.5f)
+                DrawSolidRect(pDevice, barX, barY, fillW, barH,
+                              on ? ((g_ActiveColumn == 4) ? theme->hiTextOn : theme->hiTextSel)
+                                 : theme->itemOn);
+            DrawFrame(pDevice, barX, barY, barW, barH, 1.0f,
+                      on ? theme->borderOn : theme->borderOff);
+            snprintf(buf, sizeof(buf), on ? ">> %3.0f%%" : "   %3.0f%%", g_CrGaugePct);
+            DrawShadowText(g_pFont, buf, (int)barX + 4, itemY + (isHD ? 1 : 0), 0xFFFFFFFF);
         }
     }
 
@@ -2071,8 +2136,8 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
         help1 = "[UP/DOWN] Select Stock    [Z/ENTER/RIGHT] Next    [0-3] Quick Select";
         help2 = "[X/ESC/LEFT] Back to M.E.F.A.2 Select";
     } else if (g_ActiveColumn == 4) {
-        help1 = "[UP/DOWN] Select Gauge    [Z/ENTER] START GAME    [0-4] Quick Select";
-        help2 = "[X/ESC/LEFT] Back to CR Stock Select";
+        help1 = "[UP/DOWN] Gauge Preset    [LEFT/RIGHT] Fine +/-1%    [Z/ENTER] START GAME";
+        help2 = "[X/ESC] Back to CR Stock Select    [0-9] Gauge 0/10/.../90%";
     }
 
     ID3DXFont *pFootFont = g_pFooterFont ? g_pFooterFont : g_pFont;
@@ -2093,6 +2158,7 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
     int trig_up = 0, trig_down = 0, trig_left = 0, trig_right = 0;
     int trig_btn1 = 0, trig_btn2 = 0, trig_btn3 = 0;
 
+    g_MenuJoyX = 0;
     JOYINFOEX joy;
     joy.dwSize = sizeof(joy);
     joy.dwFlags = JOY_RETURNALL;
@@ -2127,6 +2193,7 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
         if ((joy.dwButtons & 2) && !(prev_buttons & 2)) trig_btn2 = 1;
         if (((joy.dwButtons & 4) && !(prev_buttons & 4)) || ((joy.dwButtons & 8) && !(prev_buttons & 8))) trig_btn3 = 1;
         prev_buttons = joy.dwButtons;
+        g_MenuJoyX = curr_x;
     }
 
     int do_up = IsKeyTriggered(VK_UP) || IsKeyTriggered('W') || trig_up;
@@ -2157,8 +2224,9 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             g_CrStockCursor = (g_CrStockCursor + CR_STOCK_ITEM_COUNT - 1) % CR_STOCK_ITEM_COUNT;
             UpdateSelectedCr();
         } else if (g_ActiveColumn == 4) {
-            g_CrGaugeCursor = (g_CrGaugeCursor + CR_GAUGE_ITEM_COUNT - 1) % CR_GAUGE_ITEM_COUNT;
-            UpdateSelectedCr();
+            g_CrGaugeCursor = (g_CrGaugeCursor + CR_GAUGE_ROW_COUNT - 1) % CR_GAUGE_ROW_COUNT;
+            if (g_CrGaugeCursor < CR_GAUGE_ITEM_COUNT) CrGaugeSetPct(g_CrGaugeItems[g_CrGaugeCursor].pct);
+            else UpdateSelectedCr();
         }
     }
     if (do_down) {
@@ -2175,8 +2243,9 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             g_CrStockCursor = (g_CrStockCursor + 1) % CR_STOCK_ITEM_COUNT;
             UpdateSelectedCr();
         } else if (g_ActiveColumn == 4) {
-            g_CrGaugeCursor = (g_CrGaugeCursor + 1) % CR_GAUGE_ITEM_COUNT;
-            UpdateSelectedCr();
+            g_CrGaugeCursor = (g_CrGaugeCursor + 1) % CR_GAUGE_ROW_COUNT;
+            if (g_CrGaugeCursor < CR_GAUGE_ITEM_COUNT) CrGaugeSetPct(g_CrGaugeItems[g_CrGaugeCursor].pct);
+            else UpdateSelectedCr();
         }
     }
 
@@ -2207,10 +2276,10 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             }
         }
     } else if (g_ActiveColumn == 4) {
-        for (int i = 0; i < CR_GAUGE_ITEM_COUNT; i++) {
+        for (int i = 0; i < 10; i++) {
             if (IsKeyTriggered('0' + i)) {
-                g_CrGaugeCursor = i;
-                UpdateSelectedCr();
+                CrGaugeSetPct((float)(i * 10));
+                g_CrGaugeCursor = CR_GAUGE_SLIDER_ROW;
             }
         }
     }
@@ -2249,13 +2318,13 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             if (diff < 1 || diff > 4) diff = 2;
 
             if (g_SelectedReMode && diff >= 2) {
-                LogMessage("All confirmed -> Starting Stage %d in Re:MODE (char=%lu, diff=%lu, Lives=%d, MEFA=0x%08X, CR Stock=%d, CR Gauge=%s)",
+                LogMessage("All confirmed -> Starting Stage %d in Re:MODE (char=%lu, diff=%lu, Lives=%d, MEFA=0x%08X, CR Stock=%d, CR Gauge=%.0f%%)",
                            stage, g_PracticeChar, diff, g_SelectedLives, g_SelectedMefaDword,
-                           g_CrStockItems[g_CrStockCursor].stock, g_CrGaugeItems[g_CrGaugeCursor].label);
+                           g_CrStockItems[g_CrStockCursor].stock, g_CrGaugePct);
             } else {
-                LogMessage("All confirmed -> Starting Stage %d in Normal MODE (char=%lu, diff=%lu, Lives=%d, MEFA=0x%08X, CR Stock=%d, CR Gauge=%s)",
+                LogMessage("All confirmed -> Starting Stage %d in Normal MODE (char=%lu, diff=%lu, Lives=%d, MEFA=0x%08X, CR Stock=%d, CR Gauge=%.0f%%)",
                            stage, g_PracticeChar, diff, g_SelectedLives, g_SelectedMefaDword,
-                           g_CrStockItems[g_CrStockCursor].stock, g_CrGaugeItems[g_CrGaugeCursor].label);
+                           g_CrStockItems[g_CrStockCursor].stock, g_CrGaugePct);
             }
 
             DWORD isRefRain = (g_SelectedReMode && diff >= 2) ? 1 : 0;
@@ -2276,10 +2345,10 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             BackupGlobalData();
             VD(SceneNext) = 2 + stage;
             PlayGameSE(1040);
-            LogMessage("All confirmed -> Starting Stage %d (char=%lu, Lives=%d, MEFA stocks=%d, dw=0x%08X, CR Stock=%d, CR Gauge=%s, CR Total=0x%08X)",
+            LogMessage("All confirmed -> Starting Stage %d (char=%lu, Lives=%d, MEFA stocks=%d, dw=0x%08X, CR Stock=%d, CR Gauge=%.0f%%, CR Total=0x%08X)",
                        stage, g_PracticeChar, g_SelectedLives, g_MefaItems[g_MefaCursor].value, g_SelectedMefaDword,
                        g_CrStockItems[g_CrStockCursor].stock,
-                       g_CrGaugeItems[g_CrGaugeCursor].label, g_SelectedCrDword);
+                       g_CrGaugePct, g_SelectedCrDword);
         }
     } else if (do_right) {
         if (g_ActiveColumn == 0) {
@@ -2338,10 +2407,7 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
             }
         }
     } else if (do_left) {
-        if (g_ActiveColumn == 4) {
-            g_ActiveColumn = 3;
-            PlayGameSE(1048);
-        } else if (g_ActiveColumn == 3) {
+        if (g_ActiveColumn == 3) {
             g_ActiveColumn = 2;
             PlayGameSE(1048);
         } else if (g_ActiveColumn == 2) {
@@ -2350,6 +2416,19 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
         } else if (g_ActiveColumn == 1) {
             g_ActiveColumn = 0;
             PlayGameSE(1048);
+        }
+    }
+
+    /* CR gauge seek bar: hold LEFT/RIGHT (keys, A/D or stick) to sweep the
+       value continuously; the first step fires on the press edge. */
+    if (g_ActiveColumn == 4) {
+        int heldL = ((GetAsyncKeyState(VK_LEFT) & 0x8000) || (GetAsyncKeyState('A') & 0x8000) || g_MenuJoyX < 0);
+        int heldR = ((GetAsyncKeyState(VK_RIGHT) & 0x8000) || (GetAsyncKeyState('D') & 0x8000) || g_MenuJoyX > 0);
+        int sdir = (heldL && !heldR) ? -1 : ((heldR && !heldL) ? 1 : 0);
+        if (sdir && CrGaugeSliderRepeat(sdir)) {
+            CrGaugeSetPct(g_CrGaugePct + (sdir > 0 ? 1.0f : -1.0f));
+            g_CrGaugeCursor = CR_GAUGE_SLIDER_ROW;
+            PlayGameSE(1040);
         }
     }
 

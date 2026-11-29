@@ -15,6 +15,10 @@ void SmdControllerInit(void);
 void SmdControllerPoll(void);
 int SmdControllerIsConnected(unsigned id);
 
+/* Non-zero while the EX practice fast-forward replays stage frames.  Device I/O
+   such as the joystick bridge must not run during it. */
+int SmdIsSimulatingStageFrame(void);
+
 void SmdKeyLatInit(void);
 void SmdKeyLatNote(long long presentDone);
 

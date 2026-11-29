@@ -745,6 +745,12 @@ static unsigned __stdcall JoyGetCapsA(unsigned id, JOYCAPSA *jc, unsigned cb) {
 #endif
     if (!g_joyIoInited) JoyIoInit();
     if (id >= 4) return g_winmmJoyGetCapsA ? g_winmmJoyGetCapsA(id, jc, cb) : JOYERR_UNPLUGGED;
+    /* Same per-frame amplification as JoyGetPosEx: id 0 always reports the bridged pad,
+       so do not probe XInput for it while the stage frame is being fast-forwarded. */
+    if (id == 0 && SmdIsSimulatingStageFrame()) {
+        JoyVirtualCaps(jc, "Smd Bridged Pad", 0x57E, 0x2009);
+        return JOYERR_NOERROR;
+    }
 
     xi = JoyXInputGrab(id, &(unsigned char[16]){0});
     JoyLogCapsConnected(id, (unsigned)xi);
@@ -884,12 +890,35 @@ static int JoyPickDI(void) {
     return first;
 }
 
+static unsigned __stdcall JoyServeNeutral(JOYINFOEX *ji) {
+    DWORD requestedSize = ji ? ji->dwSize : 0, requestedFlags = ji ? ji->dwFlags : 0;
+
+    if (!ji) return JOYERR_PARMS;
+    if (requestedSize > sizeof(JOYINFOEX)) requestedSize = sizeof(JOYINFOEX);
+    memset(ji, 0, requestedSize);
+    ji->dwSize = requestedSize;
+    ji->dwFlags = requestedFlags;
+    ji->dwXpos = ji->dwYpos = ji->dwZpos = ji->dwRpos = 32767;
+    ji->dwUpos = ji->dwVpos = 0;
+    ji->dwPOV = 0xFFFF;
+    return JOYERR_NOERROR;
+}
+
 static unsigned __stdcall JoyGetPosEx(unsigned id, JOYINFOEX *ji) {
     DWORD requestedSize = ji ? ji->dwSize : 0, requestedFlags = ji ? ji->dwFlags : 0;
     JOYINFOEX st;
 
     if (!g_joyIoInited) JoyIoInit();
     if (!g_joyImportsPatched) PatchJoyImports();
+    /* The game polls the pad once per stage frame.  During the EX practice fast-forward
+       that happens tens of thousands of times inside one real frame, and each call below
+       opens/polls every DirectInput, winmm and XInput device.  The simulation forces the
+       pad state to neutral anyway (ReplayInputQueryHook returns 0 while simulating), so
+       serve the neutral state without touching a single device. */
+    if (SmdIsSimulatingStageFrame()) {
+        if (id == 0) return JoyServeNeutral(ji);
+        return JOYERR_UNPLUGGED;
+    }
 
     if (id == 0) {
         int haveNative = 0;
