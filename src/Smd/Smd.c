@@ -1,4 +1,4 @@
-#define VERSION "0.3.7"
+#define VERSION "0.3.8"
 #define CINTERFACE
 #define COBJMACROS
 #define DIRECTINPUT_VERSION 0x0800
@@ -2510,11 +2510,13 @@ static void ExOnRetry(int stage) {
 }
 
 static int g_practiceReturn = 0;   
+static int g_extraStageReturn = 0;
 static int g_lastPracticeCursor = -2; 
 
 static void __stdcall GameStartHook(int stage) {
     int practiceStart = g_practiceScorePending && stage == g_practiceScoreStage;
     g_practiceReturn = (*(volatile unsigned char*)(uintptr_t)0x4dade0 != 0);
+    g_extraStageReturn = (stage == 4 && !g_practiceReturn);
     {
         unsigned *gs = (unsigned*)(uintptr_t)0x4e93c8;
         unsigned cursorPlus1 = gs ? *gs ? *(unsigned*)(*gs + 0x10) : 0 : 0;
@@ -3246,6 +3248,16 @@ static void ExSkipTo(int target, int area) {
         int drop = 0;
 
         if (t < target && (ty == 0 || ty == 6)) drop = 1;
+        /* Keep EX background transition controllers:
+           - 0x00040450 (t=6462): Area 2 W-E_BG_L.tga / W-E_BG_R.tga walls
+           - 0x00080BFC (t=14092): Area 4 background transition object */
+        if (drop && ty == 0 && n[3] && !IsBadReadPtr((void*)(uintptr_t)n[3], 48)) {
+            unsigned *sa = (unsigned*)(uintptr_t)n[3];
+            if (sa[2] == 1 && (sa[3] == 0x00040450 || sa[3] == 0x00080BFC)) {
+                drop = 0;
+                Log("ExArea: kept background spawn t=%d id=%08X", t, sa[3]);
+            }
+        }
         if (drop && ty == 0 && n[3] && !IsBadReadPtr((void*)(uintptr_t)n[3], 24) && spawnLogged < 800) {
             unsigned *sa = (unsigned*)(uintptr_t)n[3];
             spawnLogged++;
@@ -3537,9 +3549,20 @@ static int ExBgSaveAll(int sel) {
         prev = n;
         n = next;
     }
-    for (k = 0; k < nt; k++)
-        Log("ExArea: background group %d: time %d, %d event(s)%s", k + 1, g_exBgGroups[k].time,
-            g_exBgGroups[k].n, (k == sel && sel > 0) ? " (taken out of the queue)" : "");
+    for (k = 0; k < nt; k++) {
+        char evb[256];
+        int en = 0;
+        evb[0] = 0;
+        for (i = 0; i < g_exBgGroups[k].n && en < (int)sizeof(evb) - 24; i++) {
+            const ExBgEv *e = &g_exBgGroups[k].ev[i];
+            int ok = 1;
+            int L = ExValInt(e->w[2], e->w[3], &ok);
+            int tex = ok ? ExValInt(e->w[4], e->w[5], &ok) : 0;
+            en += sprintf(evb + en, " [t%d L%d tex%02X]", e->type, L, ok ? tex : 0xFF);
+        }
+        Log("ExArea: background group %d: time %d, %d event(s)%s %s", k + 1, g_exBgGroups[k].time,
+            g_exBgGroups[k].n, (k == sel && sel > 0) ? " (taken out of the queue)" : "", evb);
+    }
     return sel > 0 && sel < nt && g_exBgGroups[sel].n > 0;
 }
 
@@ -4267,12 +4290,20 @@ static unsigned char __attribute__((fastcall)) TitleInitHook(void *title) {
         char *t = (char*)title;
         g_practiceReturn = 0;
         g_exReturnPracticeMenuPending = 0;
+        g_extraStageReturn = 0;
         if (g_origTitleUpd) {
             g_practiceMenuOpenWait = 3;
             g_practiceMenuOpenTries = 0;
             Log("ReturnToPractice: title created after a practice run, the Practice menu opens in 3 frames");
         } else if (!IsBadReadPtr(t, 0x23300)) {
             PracticeMenuOpen(t, "title init");
+        }
+    } else if (g_extraStageReturn) {
+        char *t = (char*)title;
+        g_extraStageReturn = 0;
+        if (!IsBadReadPtr(t, 0x23300)) {
+            *(int*)(t + 0x2324c) = 1;
+            Log("ExtraCursor: title cursor set to Extra Start (1)");
         }
     }
     return r;
@@ -4881,6 +4912,21 @@ static unsigned char __cdecl EventDispatchImpl(int frame) {
     return ((PF_EventDispatch)(uintptr_t)0x430020)(frame);
 }
 
+static void ExSuppressBossPracticeDialogue(void) {
+    if (g_ExBossDlgSkip && ((g_exRun && g_exBossRun >= 1) || g_practiceBossActive))
+        *(volatile unsigned char*)(uintptr_t)0x4ea548 = 0;
+}
+
+static void __cdecl ExDlgUpdateHook(void) {
+    ExSuppressBossPracticeDialogue();
+    ((void (__cdecl *)(void))(uintptr_t)0x434740)();
+}
+
+static void __cdecl ExDlgRenderHook(void) {
+    ExSuppressBossPracticeDialogue();
+    ((void (__cdecl *)(void))(uintptr_t)0x434970)();
+}
+
 static unsigned char __cdecl EventDispatchHook(int frame) {
     LARGE_INTEGER a, b;
     unsigned char result;
@@ -4892,6 +4938,7 @@ static unsigned char __cdecl EventDispatchHook(int frame) {
     }
     QueryPerformanceCounter(&a);
     result = EventDispatchImpl(frame);
+    ExSuppressBossPracticeDialogue();
     QueryPerformanceCounter(&b);
     LONGLONG dt = b.QuadPart - a.QuadPart;
     g_gamePerf[0].ticks += dt;
@@ -5002,6 +5049,9 @@ static void PatchExAreaSelect(void) {
         Log("ExArea: queued BGM event op hooked");
     if (HookCall(0x42f475, 0x42a030, (void*)&ExVmSpawnHook))
         Log("ExArea: VM spawn op hooked");
+    if (HookCall(0x413c8e, 0x434740, (void*)&ExDlgUpdateHook) &&
+        HookCall(0x413e2b, 0x434970, (void*)&ExDlgRenderHook))
+        Log("ExArea: dialogue update/render hooks installed");
 }
 
 typedef int (__cdecl *PF_VmSpawnReg)(void *a, void *b);
