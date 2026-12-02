@@ -1,4 +1,4 @@
-#define VERSION "0.3.8"
+#define VERSION "0.3.9"
 #define CINTERFACE
 #define COBJMACROS
 #define DIRECTINPUT_VERSION 0x0800
@@ -2400,6 +2400,9 @@ static unsigned char __cdecl Op2Hook(void *thr, void *args) {
         g_exOpLog--;
         Log("ExArea: op2 thread=%p ip=%d wait=%d frame=%d", thr, *(int*)((char*)thr + 0x14),
             *(int*)((char*)thr + 0x10), *(volatile int*)(uintptr_t)0x4dadf8);
+    }
+    if (g_exRun && *(int*)((char*)thr + 0x14) == 903620) {
+        *(float*)((char*)thr + 0x50) = (float)(*(volatile int*)(uintptr_t)0x4dadf8);
     }
     if (g_exShorten) {
         int *w = (int*)((char*)thr + 0x10);
