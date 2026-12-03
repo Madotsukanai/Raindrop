@@ -285,17 +285,71 @@ struct Vertex2D {
     DWORD color;
 };
 
-static void DrawSolidRect(IDirect3DDevice9 *pDevice, float x, float y, float w, float h, DWORD color) {
-    struct Vertex2D verts[4] = {
-        { x,     y,     0.0f, 1.0f, color },
-        { x + w, y,     0.0f, 1.0f, color },
-        { x,     y + h, 0.0f, 1.0f, color },
-        { x + w, y + h, 0.0f, 1.0f, color }
-    };
+/* ---- Menu draw batching ----
+ * The stage menu used to issue one DrawPrimitiveUP per rectangle and two
+ * ID3DXFont::DrawTextA calls (shadow + text, each with its own internal
+ * sprite Begin/End and state save/restore) per string, every frame.
+ * Now rectangles are queued into one vertex array and drawn with a single
+ * call, and text is queued and drawn through one shared ID3DXSprite batch.
+ * All rectangles are drawn before all text; no text is ever covered by a
+ * later rectangle in the menu layout, so the picture is unchanged. */
+#define RECT_BATCH_MAX 160
+static struct Vertex2D g_RectVerts[RECT_BATCH_MAX * 6];
+static int g_RectCount = 0;
 
-    pDevice->lpVtbl->SetFVF(pDevice, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
-    pDevice->lpVtbl->DrawPrimitiveUP(pDevice, D3DPT_TRIANGLESTRIP, 2, verts, sizeof(struct Vertex2D));
+static void DrawSolidRect(IDirect3DDevice9 *pDevice, float x, float y, float w, float h, DWORD color) {
+    (void)pDevice;
+    if (g_RectCount >= RECT_BATCH_MAX) return;
+    struct Vertex2D *v = &g_RectVerts[g_RectCount * 6];
+    g_RectCount++;
+    float x2 = x + w, y2 = y + h;
+    v[0] = (struct Vertex2D){ x,  y,  0.0f, 1.0f, color };
+    v[1] = (struct Vertex2D){ x2, y,  0.0f, 1.0f, color };
+    v[2] = (struct Vertex2D){ x,  y2, 0.0f, 1.0f, color };
+    v[3] = (struct Vertex2D){ x2, y,  0.0f, 1.0f, color };
+    v[4] = (struct Vertex2D){ x2, y2, 0.0f, 1.0f, color };
+    v[5] = (struct Vertex2D){ x,  y2, 0.0f, 1.0f, color };
 }
+
+static void FlushRects(IDirect3DDevice9 *pDevice) {
+    if (g_RectCount <= 0) return;
+    pDevice->lpVtbl->SetFVF(pDevice, D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+    pDevice->lpVtbl->DrawPrimitiveUP(pDevice, D3DPT_TRIANGLELIST, (UINT)(g_RectCount * 2),
+                                     g_RectVerts, sizeof(struct Vertex2D));
+    g_RectCount = 0;
+}
+
+/* Minimal ID3DXSprite vtable (only Begin/End are called). */
+#ifndef D3DXSPRITE_ALPHABLEND
+#define D3DXSPRITE_ALPHABLEND 0x10
+#endif
+typedef struct ID3DXSpriteVtbl {
+    HRESULT (STDMETHODCALLTYPE *QueryInterface)(ID3DXSprite *, REFIID, void **);  /*  0 */
+    ULONG (STDMETHODCALLTYPE *AddRef)(ID3DXSprite *);                             /*  1 */
+    ULONG (STDMETHODCALLTYPE *Release)(ID3DXSprite *);                            /*  2 */
+    void (STDMETHODCALLTYPE *GetDevice)(void);                                    /*  3 */
+    void (STDMETHODCALLTYPE *GetTransform)(void);                                 /*  4 */
+    void (STDMETHODCALLTYPE *SetTransform)(void);                                 /*  5 */
+    void (STDMETHODCALLTYPE *SetWorldViewRH)(void);                               /*  6 */
+    void (STDMETHODCALLTYPE *SetWorldViewLH)(void);                               /*  7 */
+    HRESULT (STDMETHODCALLTYPE *Begin)(ID3DXSprite *, DWORD);                     /*  8 */
+    void (STDMETHODCALLTYPE *Draw)(void);                                         /*  9 */
+    void (STDMETHODCALLTYPE *Flush)(void);                                        /* 10 */
+    HRESULT (STDMETHODCALLTYPE *End)(ID3DXSprite *);                              /* 11 */
+    void (STDMETHODCALLTYPE *OnLostDevice)(void);                                 /* 12 */
+    void (STDMETHODCALLTYPE *OnResetDevice)(void);                                /* 13 */
+} ID3DXSpriteVtbl;
+
+struct ID3DXSprite {
+    const ID3DXSpriteVtbl *lpVtbl;
+};
+
+typedef char d3dx9_sprite_vtbl_layout_check[
+    (offsetof(ID3DXSpriteVtbl, End) == 11 * sizeof(void *)) ? 1 : -1];
+
+typedef HRESULT (WINAPI *PFN_D3DXCreateSprite)(LPDIRECT3DDEVICE9 pDevice, ID3DXSprite **ppSprite);
+
+static ID3DXSprite *g_pSprite = NULL;
 
 static void DrawFrame(IDirect3DDevice9 *pDevice, float x, float y, float w, float h, float t, DWORD color) {
     DrawSolidRect(pDevice, x - t, y - t, w + 2.0f * t, t, color);          
@@ -310,6 +364,7 @@ static void EnsureFont(IDirect3DDevice9 *pDevice, DWORD screenW) {
         if (g_pStageFont) { g_pStageFont->lpVtbl->Release(g_pStageFont); g_pStageFont = NULL; }
         if (g_pTitleFont) { g_pTitleFont->lpVtbl->Release(g_pTitleFont); g_pTitleFont = NULL; }
         if (g_pFooterFont) { g_pFooterFont->lpVtbl->Release(g_pFooterFont); g_pFooterFont = NULL; }
+        if (g_pSprite) { g_pSprite->lpVtbl->Release(g_pSprite); g_pSprite = NULL; }
     }
     if (!g_pFont) {
         HMODULE hD3DX = GetModuleHandleA("d3dx9_42.dll");
@@ -334,6 +389,11 @@ static void EnsureFont(IDirect3DDevice9 *pDevice, DWORD screenW) {
                 pfnCreateFont(pDevice, footerH, 0, FW_BOLD, 1, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
                               "Arial", &g_pFooterFont);
+                if (!g_pSprite) {
+                    PFN_D3DXCreateSprite pfnCreateSprite =
+                        (PFN_D3DXCreateSprite)GetProcAddress(hD3DX, "D3DXCreateSprite");
+                    if (pfnCreateSprite && FAILED(pfnCreateSprite(pDevice, &g_pSprite))) g_pSprite = NULL;
+                }
                 g_CurrentFontWidth = screenW;
                 LogMessage("Fonts created for screenW=%lu: itemH=%d, stageH=%d, titleH=%d, footerH=%d",
                            screenW, itemH, stageH, titleH, footerH);
@@ -342,12 +402,57 @@ static void EnsureFont(IDirect3DDevice9 *pDevice, DWORD screenW) {
     }
 }
 
+typedef struct {
+    ID3DXFont *font;
+    int x, y;
+    DWORD color;
+    char text[192];
+} TextCmd;
+
+#define TEXT_BATCH_MAX 128
+static TextCmd g_TextCmds[TEXT_BATCH_MAX];
+static int g_TextCount = 0;
+
+/* Queues a shadowed string; it is actually drawn by FlushMenuDraw(). */
 static void DrawShadowText(ID3DXFont *pFont, const char *text, int x, int y, DWORD color) {
-    if (!pFont) return;
-    RECT rcShadow = { x + 2, y + 2, x + 1200, y + 100 };
-    RECT rcText   = { x,     y,     x + 1200, y + 100 };
-    pFont->lpVtbl->DrawTextA(pFont, NULL, text, -1, &rcShadow, DT_LEFT | DT_NOCLIP, 0xFF000000);
-    pFont->lpVtbl->DrawTextA(pFont, NULL, text, -1, &rcText,   DT_LEFT | DT_NOCLIP, color);
+    if (!pFont || !text || g_TextCount >= TEXT_BATCH_MAX) return;
+    TextCmd *c = &g_TextCmds[g_TextCount++];
+    c->font = pFont;
+    c->x = x;
+    c->y = y;
+    c->color = color;
+    strncpy(c->text, text, sizeof(c->text) - 1);
+    c->text[sizeof(c->text) - 1] = '\0';
+}
+
+/* Draws all queued rectangles (one draw call), then all queued text (one
+   sprite batch, grouped by font so glyph textures are not switched back and
+   forth; order is preserved within each font). */
+static void FlushMenuDraw(IDirect3DDevice9 *pDevice) {
+    FlushRects(pDevice);
+    if (g_TextCount <= 0) return;
+
+    ID3DXSprite *sprite = NULL;
+    if (g_pSprite && SUCCEEDED(g_pSprite->lpVtbl->Begin(g_pSprite, D3DXSPRITE_ALPHABLEND))) {
+        sprite = g_pSprite;
+    }
+
+    ID3DXFont *fonts[4] = { g_pFont, g_pStageFont, g_pTitleFont, g_pFooterFont };
+    for (int f = 0; f < 4; f++) {
+        ID3DXFont *pFont = fonts[f];
+        if (!pFont) continue;
+        for (int i = 0; i < g_TextCount; i++) {
+            const TextCmd *c = &g_TextCmds[i];
+            if (c->font != pFont) continue;
+            RECT rcShadow = { c->x + 2, c->y + 2, c->x + 1200, c->y + 100 };
+            RECT rcText   = { c->x,     c->y,     c->x + 1200, c->y + 100 };
+            pFont->lpVtbl->DrawTextA(pFont, sprite, c->text, -1, &rcShadow, DT_LEFT | DT_NOCLIP, 0xFF000000);
+            pFont->lpVtbl->DrawTextA(pFont, sprite, c->text, -1, &rcText,   DT_LEFT | DT_NOCLIP, c->color);
+        }
+    }
+
+    if (sprite) sprite->lpVtbl->End(sprite);
+    g_TextCount = 0;
 }
 
 typedef struct {
@@ -904,7 +1009,7 @@ static BOOL WINAPI Mine_GetKeyboardState(PBYTE p) {
     BOOL r = orig_GetKeyboardState(p);
     if (r && p) {
         DWORD scene = VD(Scene);
-        int inStage = ((scene >= 2 && scene <= 7) || scene == 10);
+        int inStage = (((scene >= 2 && scene <= 7) || scene == 10) && VD(GameMode) != 2);
         static int qWasDown = 0;
         static int rWasDown = 0;
         static int escWasDown = 0;
@@ -1845,6 +1950,8 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
 
     EnsureFont(pDevice, vp.Width);
     if (!g_pFont || !g_pTitleFont) return;
+    g_RectCount = 0;
+    g_TextCount = 0;
 
     DWORD fvf, alphaBlend, srcBlend, destBlend, zEnable, lighting, cullMode;
     pDevice->lpVtbl->GetFVF(pDevice, &fvf);
@@ -2155,6 +2262,8 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
     DrawShadowText(pFootFont, help1, (int)startX + (isHD ? 16 : 10), (int)footerY + (isHD ? 8 : 5), theme->foot1);
     DrawShadowText(pFootFont, help2, (int)startX + (isHD ? 16 : 10), (int)footerY + (isHD ? 32 : 23), theme->foot2);
 
+    FlushMenuDraw(pDevice);
+
     int trig_up = 0, trig_down = 0, trig_left = 0, trig_right = 0;
     int trig_btn1 = 0, trig_btn2 = 0, trig_btn3 = 0;
 
@@ -2441,6 +2550,296 @@ void __cdecl OnRenderMenu(IDirect3DDevice9 *pDevice) {
     pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_CULLMODE, cullMode);
 }
 
+/* ======================================================================
+ * Replay pause
+ *
+ * In replay playback (GameMode 2) the game does not open its pause menu:
+ * ESC is handled by a branch in the per-tick input code that immediately
+ * sets the next scene (back to the replay list). To get a real pause:
+ *   - the per-frame game update (called once per logic tick from the main
+ *     loop) is hooked; while paused it is skipped, so the replay input
+ *     stream, frame counters and scripts all stand still and resume in sync;
+ *   - the ESC-quits-replay branch is disabled (conditional jump -> jmp);
+ *   - ESC opens an overlay menu (RESUME / QUIT REPLAY) drawn from EndScene.
+ * Both patch sites are located by byte signature, so this works for the disc
+ * and Steam builds; if anything fails to match, nothing is patched and the
+ * original ESC-quits-replay behaviour is kept.
+ * ====================================================================== */
+static const int g_ReplayPauseEnabled = 1;
+static volatile int g_ReplayPaused = 0;
+static int g_ReplayPauseCursor = 0;
+static DWORD g_ReplayExitSceneVar = 0;   /* address of "scene to go to when a replay is quit" */
+static DWORD g_GameTickOrig = 0;
+
+typedef unsigned char (__cdecl *PFN_GameTick)(void);
+
+static int ReplayPauseEscEdge(void) {
+    static int prev = 0;
+    int cur = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+    void *pInputMgr = *(void**)g_A->InputMgr;
+    if (!cur && orig_IsKeyPressed && pInputMgr && !IsBadReadPtr(pInputMgr, 16)) {
+        cur = orig_IsKeyPressed(pInputMgr, 0x1B) ? 1 : 0;   /* pad "Exit" button etc. */
+    }
+    int edge = cur && !prev;
+    prev = cur;
+    return edge;
+}
+
+static void ReplayPauseJoy(int *up, int *down, int *dec, int *can) {
+    static int prevY = 0;
+    static DWORD prevB = 0;
+    JOYINFOEX joy;
+    *up = *down = *dec = *can = 0;
+    joy.dwSize = sizeof(joy);
+    joy.dwFlags = JOY_RETURNALL;
+    if (joyGetPosEx(0, &joy) != JOYERR_NOERROR) return;
+    int cy = 0;
+    if (joy.dwYpos < 0x3000) cy = -1;
+    else if (joy.dwYpos > 0xD000) cy = 1;
+    if (joy.dwPOV != JOY_POVCENTERED) {
+        if (joy.dwPOV == JOY_POVFORWARD || joy.dwPOV == 4500 || joy.dwPOV == 31500) cy = -1;
+        if (joy.dwPOV == JOY_POVBACKWARD || joy.dwPOV == 13500 || joy.dwPOV == 22500) cy = 1;
+    }
+    if (cy == -1 && prevY != -1) *up = 1;
+    if (cy == 1 && prevY != 1) *down = 1;
+    prevY = cy;
+    if ((joy.dwButtons & 1) && !(prevB & 1)) *dec = 1;
+    if ((joy.dwButtons & 2) && !(prevB & 2)) *can = 1;
+    prevB = joy.dwButtons;
+}
+
+static void ReplayPauseQuit(void) {
+    DWORD exitScene = g_ReplayExitSceneVar ? *(volatile DWORD*)g_ReplayExitSceneVar : 1;
+    VD(SceneNext) = exitScene;
+    VD(ReplaySlot) = 0;
+    g_ReplayPaused = 0;
+    LogMessage("ReplayPause: quit replay -> scene %lu", exitScene);
+}
+
+static void ReplayPauseUpdate(void) {
+    if (VD(GameMode) != 2) {
+        g_ReplayPaused = 0;
+        return;
+    }
+
+    int esc = ReplayPauseEscEdge();
+    if (!g_ReplayPaused) {
+        if (esc) {
+            g_ReplayPaused = 1;
+            g_ReplayPauseCursor = 0;
+            BurnMenuOpenEdges();
+            IsKeyTriggered('X');
+            IsKeyTriggered('Q');
+            IsKeyTriggered(VK_UP);
+            IsKeyTriggered(VK_DOWN);
+            PlayGameSE(1040);
+            LogMessage("ReplayPause: paused (scene=%lu frame=%lu)", VD(Scene), VD(FrameCnt));
+        }
+        return;
+    }
+
+    int jUp, jDown, jDec, jCan;
+    ReplayPauseJoy(&jUp, &jDown, &jDec, &jCan);
+    int kUp = IsKeyTriggered(VK_UP) | IsKeyTriggered('W');
+    int kDown = IsKeyTriggered(VK_DOWN) | IsKeyTriggered('S');
+    int kDec = IsKeyTriggered('Z') | IsKeyTriggered(VK_RETURN) | IsKeyTriggered(VK_SPACE);
+    int kCan = IsKeyTriggered('X');
+    int kQuit = IsKeyTriggered('Q');
+
+    if (kUp || jUp || kDown || jDown) {
+        g_ReplayPauseCursor ^= 1;
+        PlayGameSE(1040);
+    }
+    if (kQuit || ((kDec || jDec) && g_ReplayPauseCursor == 1)) {
+        ReplayPauseQuit();
+        return;
+    }
+    if (esc || kCan || jCan || ((kDec || jDec) && g_ReplayPauseCursor == 0)) {
+        g_ReplayPaused = 0;
+        PlayGameSE((esc || kCan || jCan) ? 1048 : 1040);
+        LogMessage("ReplayPause: resumed");
+    }
+}
+
+/* Replaces the main loop's `call <game update>`. */
+__attribute__((used)) static unsigned char __cdecl GameTickHook(void) {
+    ReplayPauseUpdate();
+    if (g_ReplayPaused) return 1;   /* skip this logic tick, keep the main loop running */
+    return ((PFN_GameTick)g_GameTickOrig)();
+}
+
+static void OnRenderReplayPause(IDirect3DDevice9 *pDevice) {
+    D3DVIEWPORT9 vp;
+    if (FAILED(pDevice->lpVtbl->GetViewport(pDevice, &vp))) {
+        vp.Width = 640;
+        vp.Height = 480;
+    }
+    EnsureFont(pDevice, vp.Width);
+    if (!g_pFont || !g_pTitleFont) return;
+    g_RectCount = 0;
+    g_TextCount = 0;
+
+    DWORD fvf, alphaBlend, srcBlend, destBlend, zEnable, lighting, cullMode;
+    pDevice->lpVtbl->GetFVF(pDevice, &fvf);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_ALPHABLENDENABLE, &alphaBlend);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_SRCBLEND, &srcBlend);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_DESTBLEND, &destBlend);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_ZENABLE, &zEnable);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_LIGHTING, &lighting);
+    pDevice->lpVtbl->GetRenderState(pDevice, D3DRS_CULLMODE, &cullMode);
+
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_ALPHABLENDENABLE, TRUE);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_ZENABLE, FALSE);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_LIGHTING, FALSE);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_CULLMODE, D3DCULL_NONE);
+    pDevice->lpVtbl->SetTexture(pDevice, 0, NULL);
+
+    int isHD = (vp.Width >= 1000);
+    float W = (float)vp.Width, H = (float)vp.Height;
+    float pw = isHD ? 480.0f : 300.0f;
+    float ph = isHD ? 176.0f : 112.0f;
+    float px = (W - pw) * 0.5f, py = (H - ph) * 0.5f;
+    float headerH = isHD ? 30.0f : 20.0f;
+    float hlH = isHD ? 26.0f : 16.0f;
+    int itemY0 = (int)py + (isHD ? 44 : 30);
+    int itemStep = isHD ? 32 : 19;
+    int textX = (int)px + (isHD ? 16 : 10);
+
+    const PracticeMenuTheme *theme = GetPracticeMenuTheme(VD(Char));
+
+    DrawSolidRect(pDevice, 0.0f, 0.0f, W, H, 0x60000000);
+    DrawFrame(pDevice, px, py, pw, ph, 2.0f, theme->borderOn);
+    DrawSolidRect(pDevice, px, py, pw, ph, theme->panel);
+    DrawSolidRect(pDevice, px + 4.0f, py + 4.0f, pw - 8.0f, headerH, theme->headerOn);
+    DrawShadowText(g_pTitleFont, "PAUSE (REPLAY)", (int)px + (isHD ? 14 : 10), (int)py + (isHD ? 8 : 5), theme->titleOn);
+
+    static const char *items[2] = { "RESUME", "QUIT REPLAY" };
+    ID3DXFont *itemFont = g_pStageFont ? g_pStageFont : g_pFont;
+    for (int i = 0; i < 2; i++) {
+        int y = itemY0 + i * itemStep;
+        char buf[64];
+        if (i == g_ReplayPauseCursor) {
+            DrawSolidRect(pDevice, px + 4.0f, (float)y - 1.0f, pw - 8.0f, hlH, theme->hiOn);
+            snprintf(buf, sizeof(buf), ">> %s", items[i]);
+            DrawShadowText(itemFont, buf, textX, y, theme->hiTextOn);
+        } else {
+            snprintf(buf, sizeof(buf), "   %s", items[i]);
+            DrawShadowText(itemFont, buf, textX, y, theme->itemOn);
+        }
+    }
+
+    ID3DXFont *footFont = g_pFooterFont ? g_pFooterFont : g_pFont;
+    DrawShadowText(footFont, "[UP/DOWN] Select    [Z/ENTER] OK", textX, (int)py + (isHD ? 112 : 72), theme->foot1);
+    DrawShadowText(footFont, "[ESC/X] Resume    [Q] Quit Replay", textX, (int)py + (isHD ? 136 : 87), theme->foot2);
+
+    FlushMenuDraw(pDevice);
+
+    pDevice->lpVtbl->SetFVF(pDevice, fvf);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_ALPHABLENDENABLE, alphaBlend);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_SRCBLEND, srcBlend);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_DESTBLEND, destBlend);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_ZENABLE, zEnable);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_LIGHTING, lighting);
+    pDevice->lpVtbl->SetRenderState(pDevice, D3DRS_CULLMODE, cullMode);
+}
+
+/* ---- signature scan + patch ---- */
+static const BYTE *FindSig(const BYTE *p, size_t n, const short *sig, int len) {
+    for (size_t i = 0; i + (size_t)len <= n; i++) {
+        int j = 0;
+        while (j < len && (sig[j] < 0 || p[i + j] == (BYTE)sig[j])) j++;
+        if (j == len) return p + i;
+    }
+    return NULL;
+}
+
+static int GetTextSection(BYTE **start, size_t *size) {
+    BYTE *base = (BYTE*)GetModuleHandleA(NULL);
+    if (!base) return 0;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+        if (memcmp(sec[i].Name, ".text", 5) == 0) {
+            *start = base + sec[i].VirtualAddress;
+            *size = sec[i].Misc.VirtualSize;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void InstallReplayPause(void) {
+    if (!g_ReplayPauseEnabled) return;
+
+    BYTE *text; size_t textSize;
+    if (!GetTextSection(&text, &textSize)) {
+        LogMessage("[ReplayPause] .text section not found, skipped");
+        return;
+    }
+
+    /* mov [..],3 ; call <game update> ; test al,al ; je ..far ; mov ecx,[InputMgr] ; test ecx,ecx ; je +7 */
+    static const short sigTick[] = {
+        0xC7, 0x05, -1, -1, -1, -1, 0x03, 0x00, 0x00, 0x00,
+        0xE8, -1, -1, -1, -1,
+        0x84, 0xC0, 0x0F, 0x84, -1, -1, -1, -1,
+        0x8B, 0x0D, -1, -1, -1, -1, 0x85, 0xC9, 0x74, 0x07
+    };
+    /* cmp [GameMode],2 ; jne skip ; test ecx,ecx ; je skip ; mov eax,[ecx] ; push 1Bh ; call [eax+10h] ;
+       test al,al ; je skip ; mov eax,[ExitScene] ; mov [SceneNext],eax ; mov [ReplaySlot],0 */
+    static const short sigEsc[] = {
+        0x83, 0x3D, -1, -1, -1, -1, 0x02, 0x75, 0x25, 0x85, 0xC9, 0x74, 0x21,
+        0x8B, 0x01, 0x6A, 0x1B, 0x8B, 0x40, 0x10, 0xFF, 0xD0, 0x84, 0xC0, 0x74, 0x14,
+        0xA1, -1, -1, -1, -1, 0xA3, -1, -1, -1, -1,
+        0xC7, 0x05, -1, -1, -1, -1, 0x00, 0x00, 0x00, 0x00
+    };
+
+    const BYTE *tick = FindSig(text, textSize, sigTick, (int)(sizeof(sigTick) / sizeof(sigTick[0])));
+    const BYTE *esc = FindSig(text, textSize, sigEsc, (int)(sizeof(sigEsc) / sizeof(sigEsc[0])));
+    if (!tick || !esc) {
+        LogMessage("[ReplayPause] signature not found (tick=%p esc=%p), skipped", tick, esc);
+        return;
+    }
+
+    BYTE *callSite = (BYTE*)tick + 10;
+    DWORD target = (DWORD)(callSite + 5) + *(const DWORD*)(callSite + 1);
+    static const BYTE tickPrologue[] = { 0x53, 0x8B, 0xDC, 0x83, 0xEC, 0x08, 0x83, 0xE4, 0xF0 };
+    if (IsBadReadPtr((void*)target, sizeof(tickPrologue)) ||
+        memcmp((void*)target, tickPrologue, sizeof(tickPrologue)) != 0) {
+        LogMessage("[ReplayPause] game update prologue mismatch at 0x%08X, skipped", target);
+        return;
+    }
+    if (*(const DWORD*)(esc + 2) != g_A->GameMode ||
+        *(const DWORD*)(esc + 31 + 1) != g_A->SceneNext ||
+        *(const DWORD*)(esc + 36 + 2) != g_A->ReplaySlot) {
+        LogMessage("[ReplayPause] ESC branch operands do not match known variables, skipped");
+        return;
+    }
+
+    g_GameTickOrig = target;
+    g_ReplayExitSceneVar = *(const DWORD*)(esc + 27);
+
+    DWORD old;
+    BYTE *jnePatch = (BYTE*)esc + 7;
+    if (!VirtualProtect(callSite, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    DWORD rel = (DWORD)GameTickHook - ((DWORD)callSite + 5);
+    memcpy(callSite + 1, &rel, 4);
+    VirtualProtect(callSite, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), callSite, 5);
+
+    if (VirtualProtect(jnePatch, 1, PAGE_EXECUTE_READWRITE, &old)) {
+        *jnePatch = 0xEB;   /* jne -> jmp: replay no longer quits on ESC */
+        VirtualProtect(jnePatch, 1, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), jnePatch, 1);
+    }
+    LogMessage("ReplayPause installed: tickCall=0x%08X update=0x%08X escBranch=0x%08X exitSceneVar=0x%08X",
+               (DWORD)callSite, target, (DWORD)jnePatch, g_ReplayExitSceneVar);
+}
+
 #ifdef REFRAIN_DEBUG_BUILD
 static void PeriodicVarDump(void) {
     static DWORD ctr = 0;
@@ -2454,7 +2853,15 @@ static void PeriodicVarDump(void) {
 }
 #endif
 
+/* IsRefrainWindowOpen() walks the whole 6000-entry task table, so evaluate it
+   at most once per rendered frame (lazily) instead of up to four times. */
+static inline int RefrainOpenCached(int *cache) {
+    if (*cache < 0) *cache = IsRefrainWindowOpen();
+    return *cache;
+}
+
 void __cdecl OnRenderHook(IDirect3DDevice9 *pDevice) {
+    int refrainOpen = -1;
 #ifdef REFRAIN_DEBUG_BUILD
     PeriodicVarDump();
 #endif
@@ -2482,7 +2889,7 @@ void __cdecl OnRenderHook(IDirect3DDevice9 *pDevice) {
     {
         DWORD curScene = VD(Scene);
         int promptUp = (curScene == 1 && !g_ShowStageMenu && !g_AutoAdvanceToDifficulty &&
-                        !IsReplayOrDemo() && IsRefrainWindowOpen() && g_RefrainWindowState == 1);
+                        !IsReplayOrDemo() && g_RefrainWindowState == 1 && RefrainOpenCached(&refrainOpen));
         if (promptUp) {
             g_RePromptFrames++;
         } else {
@@ -2579,7 +2986,7 @@ void __cdecl OnRenderHook(IDirect3DDevice9 *pDevice) {
     }
 
     if (currentScene == 1) {
-        if (!IsRefrainWindowOpen()) {
+        if (!RefrainOpenCached(&refrainOpen)) {
             g_RefrainWindowState = 0;
             if (!g_ShowStageMenu && !g_AutoAdvanceToDifficulty) {
                 g_RefrainSubMenuCursor = 0;
@@ -2595,12 +3002,12 @@ void __cdecl OnRenderHook(IDirect3DDevice9 *pDevice) {
         g_AutoNavTimer++;
 
         if (g_AutoNavPhase == 0) {
-            if (g_AutoNavTimer >= 2 && (g_AutoNavTimer % 2 == 0) && !IsRefrainWindowOpen()) {
+            if (g_AutoNavTimer >= 2 && (g_AutoNavTimer % 2 == 0) && !RefrainOpenCached(&refrainOpen)) {
                 g_SimulatedKeyAction = SIMKEY_DECIDE;
             } else {
                 g_SimulatedKeyAction = SIMKEY_NONE;
             }
-            if (g_AutoNavTimer >= 3 && IsRefrainWindowOpen()) {
+            if (g_AutoNavTimer >= 3 && RefrainOpenCached(&refrainOpen)) {
                 LogMessage("AutoNav: Phase 0 complete! RefRain window opened at timer=%d", g_AutoNavTimer);
                 if (g_AutoNavTarget == 1) {
                     g_AutoAdvanceToDifficulty = 0;
@@ -2667,17 +3074,77 @@ void __cdecl OnRenderHook(IDirect3DDevice9 *pDevice) {
 
     if (g_ShowStageMenu) {
         OnRenderMenu(pDevice);
+    } else if (g_ReplayPaused && VD(GameMode) == 2) {
+        OnRenderReplayPause(pDevice);
+    }
+}
+
+/* Adaptive low-latency sync.
+ *
+ * Waiting for the GPU every frame removes CPU/GPU overlap: when the machine
+ * is already struggling (frame interval above the game's own timer), the wait
+ * turns "max(cpu, gpu)" into "cpu + gpu" and makes things worse. So the sync
+ * is dropped while the average frame interval is clearly worse than the best
+ * interval seen in this session, and retried every ~10 s. In normal play
+ * (interval == best) behaviour is the same as before.
+ * Intervals over 200 ms (loading, pause, window drag) are ignored. */
+static volatile int g_FlushSyncOn = 1;
+
+static void AdaptFlushSync(void) {
+    static LONGLONG last = 0, sum = 0, best = 0;
+    static int n = 0, offFrames = 0;
+    LARGE_INTEGER li;
+    if (!g_LatQpcFreq) return;
+    QueryPerformanceCounter(&li);
+    if (last) {
+        LONGLONG d = li.QuadPart - last;
+        if (d < g_LatQpcFreq / 5) { sum += d; n++; }
+    }
+    last = li.QuadPart;
+    if (n < 60) return;
+
+    LONGLONG avg = sum / n;
+    sum = 0; n = 0;
+    if (!best || avg < best) best = avg;
+
+    if (g_FlushSyncOn) {
+        if (avg * 100 > best * 112) {
+            g_FlushSyncOn = 0;
+            offFrames = 0;
+            LogMessage("FlushGPUQueue: frame interval %.2f ms (best %.2f ms) -> GPU sync OFF",
+                       avg * 1000.0 / g_LatQpcFreq, best * 1000.0 / g_LatQpcFreq);
+        }
+    } else {
+        offFrames += 60;
+        if (offFrames >= 600) {
+            g_FlushSyncOn = 1;
+            LogMessage("FlushGPUQueue: retrying GPU sync");
+        }
     }
 }
 
 void __cdecl FlushGPUQueue(IDirect3DDevice9 *pDevice) {
     if (!g_LowLatencyMode || !pDevice) return;
+    AdaptFlushSync();
+    if (!g_FlushSyncOn) return;
     if (!g_pEventQuery) {
         pDevice->lpVtbl->CreateQuery(pDevice, D3DQUERYTYPE_EVENT, &g_pEventQuery);
     }
     if (g_pEventQuery) {
         g_pEventQuery->lpVtbl->Issue(g_pEventQuery, D3DISSUE_END);
-        while (g_pEventQuery->lpVtbl->GetData(g_pEventQuery, NULL, 0, D3DGETDATA_FLUSH) == S_FALSE) {
+        /* Flush the command buffer once, then poll without FLUSH. Passing
+           D3DGETDATA_FLUSH on every poll re-submits work each iteration
+           (expensive under wined3d/DXVK). PAUSE first for lowest latency,
+           then yield the timeslice; 100 ms bail-out so a stalled GPU or a
+           minimized window can never hang the render thread. */
+        HRESULT hr = g_pEventQuery->lpVtbl->GetData(g_pEventQuery, NULL, 0, D3DGETDATA_FLUSH);
+        DWORD t0 = GetTickCount();
+        unsigned spins = 0;
+        while (hr == S_FALSE) {
+            if (spins < 256) __builtin_ia32_pause();
+            else SwitchToThread();
+            hr = g_pEventQuery->lpVtbl->GetData(g_pEventQuery, NULL, 0, 0);
+            if ((++spins & 0x3FF) == 0 && GetTickCount() - t0 > 100) break;
         }
     }
 }
@@ -3072,7 +3539,13 @@ static void ResetStageScore(void) {
  *  - フレームカウンタ 0x5abb78 が止まった(=ポーズ)/再開した瞬間の、ゲーム変数領域の差分
  *  - IsKeyTriggered が true を返したキー
  */
+/* Diagnostic only (logging); in release builds LogMessage is a no-op, so the
+   polling thread and per-frame memory snapshots would be pure overhead. */
+#ifdef REFRAIN_DEBUG_BUILD
 static const int g_PauseDiag = 1;
+#else
+static const int g_PauseDiag = 0;
+#endif
 #define PD_NRANGE 6
 #define PD_MAXDW 128
 static volatile int g_pdFrozen = 0;
@@ -3607,6 +4080,7 @@ static void InstallHooks(void) {
     }
 
     InstallViewIdxWatch();
+    InstallReplayPause();
 }
 
 static void DetectVersion(void) {

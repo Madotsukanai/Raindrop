@@ -345,6 +345,8 @@ static ULONG STDMETHODCALLTYPE ES_Release(void *self) {
 
 static void D7_MarkDirty(D7Surf *s, const RECT *r) {
     RECT c;
+    /* quads already queued against this texture must be drawn with its old contents */
+    if (g_d7bq && s == g_d7bTex) D7_BatchFlush();
     if (!r) {
         s->dirty = 1;
         s->dpart = 0;
@@ -474,14 +476,58 @@ static void D7_Blit(D7Surf *d, const RECT *drIn, D7Surf *s, const RECT *srIn, in
             memcpy(dp + dr.left * db, sp + sr.left * sb, (size_t)dw * (size_t)db);
             continue;
         }
-        for (x = 0; x < dw; x++) {
-            int dx = dr.left + x, sx = sr.left + (int)((long long)x * sw / dw);
-            DWORD raw;
-            if (dx < 0 || dx >= d->w || sx < 0 || sx >= s->w) continue;
-            raw = D7_Rd(s, sp + sx * sb);
-            if (useKey && s->hasKey && (raw & ~s->fmt.m[3]) == (s->keyLo & ~s->fmt.m[3])) continue;
-            if (!same) raw = D7_FromArgb(&d->fmt, D7_ToArgb(&s->fmt, raw));
-            D7_Wr(d, dp + dx * db, raw);
+        {
+            const DWORD km = ~s->fmt.m[3], kv = s->keyLo & ~s->fmt.m[3];
+            const int keyOn = (useKey && s->hasKey);
+            if (sw == dw) {
+                /* 1:1 copy: no per-pixel division, x range clipped once */
+                int xs = 0, xe = dw;
+                int a = -dr.left, b = -sr.left, e1 = d->w - dr.left, e2 = s->w - sr.left;
+                if (a > xs) xs = a;
+                if (b > xs) xs = b;
+                if (e1 < xe) xe = e1;
+                if (e2 < xe) xe = e2;
+                if (xs >= xe) continue;
+                if (same && sb == 4) {
+                    const DWORD *sd = (const DWORD*)(sp + (size_t)(sr.left + xs) * 4);
+                    DWORD *dd = (DWORD*)(dp + (size_t)(dr.left + xs) * 4);
+                    int n = xe - xs;
+                    if (!keyOn) memmove(dd, sd, (size_t)n * 4);
+                    else for (x = 0; x < n; x++) { DWORD raw = sd[x]; if ((raw & km) != kv) dd[x] = raw; }
+                    continue;
+                }
+                if (same && sb == 2) {
+                    const WORD *sd = (const WORD*)(sp + (size_t)(sr.left + xs) * 2);
+                    WORD *dd = (WORD*)(dp + (size_t)(dr.left + xs) * 2);
+                    int n = xe - xs;
+                    if (!keyOn) memmove(dd, sd, (size_t)n * 2);
+                    else for (x = 0; x < n; x++) { DWORD raw = sd[x]; if ((raw & km) != kv) dd[x] = (WORD)raw; }
+                    continue;
+                }
+                for (x = xs; x < xe; x++) {
+                    DWORD raw = D7_Rd(s, sp + (sr.left + x) * sb);
+                    if (keyOn && (raw & km) == kv) continue;
+                    if (!same) raw = D7_FromArgb(&d->fmt, D7_ToArgb(&s->fmt, raw));
+                    D7_Wr(d, dp + (dr.left + x) * db, raw);
+                }
+                continue;
+            }
+            {
+                /* scaled: 32-bit division is enough for any realistic surface size
+                   (x * sw stays below 2^32); the 64-bit path is a libcall on i686 */
+                const int fast = (dw < 65536 && sw < 65536);
+                for (x = 0; x < dw; x++) {
+                    int dx = dr.left + x;
+                    int sx = sr.left + (fast ? (int)(((unsigned)x * (unsigned)sw) / (unsigned)dw)
+                                             : (int)((long long)x * sw / dw));
+                    DWORD raw;
+                    if (dx < 0 || dx >= d->w || sx < 0 || sx >= s->w) continue;
+                    raw = D7_Rd(s, sp + sx * sb);
+                    if (keyOn && (raw & km) == kv) continue;
+                    if (!same) raw = D7_FromArgb(&d->fmt, D7_ToArgb(&s->fmt, raw));
+                    D7_Wr(d, dp + dx * db, raw);
+                }
+            }
         }
     }
     D7_MarkDirty(d, &dr);
@@ -499,7 +545,15 @@ static void D7_Fill(D7Surf *d, const RECT *rIn, DWORD raw) {
     db = d->bpp / 8;
     for (y = r.top; y < r.bottom; y++) {
         unsigned char *dp = d->bits + (size_t)y * (size_t)d->pitch;
-        for (x = r.left; x < r.right; x++) D7_Wr(d, dp + x * db, raw);
+        if (db == 4) {
+            DWORD *p = (DWORD*)dp + r.left;
+            for (x = r.left; x < r.right; x++) *p++ = raw;
+        } else if (db == 2) {
+            WORD *p = (WORD*)dp + r.left;
+            for (x = r.left; x < r.right; x++) *p++ = (WORD)raw;
+        } else {
+            for (x = r.left; x < r.right; x++) D7_Wr(d, dp + x * db, raw);
+        }
     }
     D7_MarkDirty(d, &r);
 }
@@ -876,6 +930,7 @@ static void D7_Present(void) {
         D7_SoftPaint(g_d7.primary);
         return;
     }
+    D7_BatchFlush();
     if (!g_paceFreq.QuadPart) QueryPerformanceFrequency(&g_paceFreq);
     paceMs = D7PaceWait();
     QueryPerformanceCounter(&t0);
@@ -1040,6 +1095,7 @@ static HRESULT STDMETHODCALLTYPE ES_Blt(void *self, RECT *dr, void *srcp, RECT *
             D3DRECT rc;
             DWORD argb = D7_ToArgb(&d->fmt, fx->dwFillColor);
             if (dr) { rc.x1 = dr->left; rc.y1 = dr->top; rc.x2 = dr->right; rc.y2 = dr->bottom; }
+            D7_BatchFlush();
             IDirect3DDevice9_Clear(g_d7.dev, dr ? 1 : 0, dr ? &rc : NULL, D3DCLEAR_TARGET, argb | 0xFF000000u, 1.0f, 0);
             g_d7.bbDirty = 1;
         } else if (s && s != d && !(flags & DDBLT_DEPTHFILL)) {
@@ -1145,6 +1201,7 @@ static void D7_SyncD3D9PixelsToDib(D7Surf *s) {
     int y;
     if (!s || !s->bits || (s->bpp != 16 && s->bpp != 32) || !g_d7.dev ||
         (s != g_d7.back3d && !s->isPrimary)) return;
+    D7_BatchFlush();   /* queued quads must reach the backbuffer before it is read back */
     /* Skip the whole GPU->CPU pull when nothing has drawn into the backbuffer
        since the last pull: the DIB already matches and any GDI content on top
        of it must be preserved. */
@@ -1431,7 +1488,7 @@ static HRESULT STDMETHODCALLTYPE EV_BeginScene(void *self) {
 
 static HRESULT STDMETHODCALLTYPE EV_EndScene(void *self) {
     TraceHit("Dev.EndScene");
-    if (g_d7.dev) { IDirect3DDevice9_EndScene(g_d7.dev); g_d7.inScene = 0; }
+    if (g_d7.dev) { D7_BatchFlush(); IDirect3DDevice9_EndScene(g_d7.dev); g_d7.inScene = 0; }
     return DD_OK;
 }
 
@@ -1445,6 +1502,7 @@ static HRESULT STDMETHODCALLTYPE EV_GetDirect3D(void *self, void **out) {
 static HRESULT STDMETHODCALLTYPE EV_Clear(void *self, DWORD count, void *rects, DWORD flags, DWORD color, float z, DWORD stencil) {
     TraceHitN("Dev.Clear", count, flags);
     if (g_d7.dev && (flags & D3DCLEAR_TARGET)) {
+        D7_BatchFlush();
         IDirect3DDevice9_Clear(g_d7.dev, count, (const D3DRECT*)rects, D3DCLEAR_TARGET, color, z, stencil);
         g_d7.bbDirty = 1;
     } else if (!g_d7.dev && g_d7Soft && g_d7.back3d && g_d7.back3d->bits) {
@@ -1463,7 +1521,10 @@ static HRESULT STDMETHODCALLTYPE EV_Clear(void *self, DWORD count, void *rects, 
 
 static HRESULT STDMETHODCALLTYPE EV_SetViewport(void *self, void *vp) {
     TraceHit("Dev.SetViewport");
-    if (g_d7.dev && vp) IDirect3DDevice9_SetViewport(g_d7.dev, (const D3DVIEWPORT9*)vp);
+    if (g_d7.dev && vp) {
+        D7_BatchFlush();
+        IDirect3DDevice9_SetViewport(g_d7.dev, (const D3DVIEWPORT9*)vp);
+    }
     return DD_OK;
 }
 
@@ -1486,7 +1547,7 @@ static HRESULT STDMETHODCALLTYPE EV_SetRenderState(void *self, DWORD st, DWORD v
     case 18: D7_ApplySamp(0, D3DSAMP_MINFILTER, D7_MapFilter(v)); break;
     case 21: break;
     case 41:
-        if (g_d7.ckEnable != (v != 0)) SmdBatchFlushQuads();
+        if (g_d7.ckEnable != (v != 0)) D7_BatchFlush();
         g_d7.ckEnable = (v != 0);
         break;
     default:
@@ -1508,6 +1569,7 @@ static HRESULT STDMETHODCALLTYPE EV_SetTexture(void *self, DWORD stage, void *te
     IDirect3DTexture9 *t = NULL;
     TraceHitN("Dev.SetTexture", stage, (unsigned long)(uintptr_t)tex);
     if (!g_d7.dev || stage >= 8) return DD_OK;
+    if (stage == 0 && g_d7bq && g_d7bTex != s) D7_BatchFlush();
     g_d7.curTex[stage] = s;
     if (s) t = D7_GetTex(s);
     D7_SetTex(stage, t);
@@ -1585,6 +1647,23 @@ static HRESULT STDMETHODCALLTYPE EV_DrawPrimitive(void *self, DWORD type, DWORD 
     t0 = g_d7.curTex[0];
     if (t0 && t0->dirty) D7_GetTex(t0);
     ck = g_d7.ckEnable && t0 && t0->hasKey;
+    /* Sprite quads (4-vertex fan, FVF 0x1C4) are queued and sent as one triangle
+       list per texture instead of one DrawPrimitiveUP per sprite. The D3D7 draw
+       flags are not used by this emulation, so they do not matter here. */
+    if (!ck && type == 6 && fvf == D7_BATCH_FVF && count == 4) {
+        const DWORD *sv = (const DWORD*)verts;
+        DWORD *dv;
+        if (g_d7bq && g_d7bTex != t0) D7_BatchFlush();
+        if (g_d7bq >= D7_BATCH_MAX) D7_BatchFlush();
+        g_d7bTex = t0;
+        dv = g_d7bv + (size_t)g_d7bq * 6 * 8;
+        memcpy(dv, sv, 3 * 8 * sizeof(DWORD));
+        memcpy(dv + 3 * 8, sv, 8 * sizeof(DWORD));
+        memcpy(dv + 4 * 8, sv + 2 * 8, 2 * 8 * sizeof(DWORD));
+        g_d7bq++;
+        return DD_OK;
+    }
+    if (g_d7bq) D7_BatchFlush();   /* keep draw order for everything that is not batched */
     if (ck) {
         DWORD at = g_d7.rsSet[D3DRS_ALPHATESTENABLE] ? g_d7.rs[D3DRS_ALPHATESTENABLE] : 0;
         DWORD af = g_d7.rsSet[D3DRS_ALPHAFUNC] ? g_d7.rs[D3DRS_ALPHAFUNC] : D3DCMP_ALWAYS;
